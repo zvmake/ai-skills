@@ -1,0 +1,65 @@
+# syntax=docker/dockerfile:1.7
+# =============================================================================
+# REFERENCE PRODUCTION DOCKERFILE (MULTI-STAGE, ROOTLESS, ZERO-SECRETS)
+# Principles:
+# 1. Pinned base image versions (strictly no :latest)
+# 2. BuildKit Secret Mount (--mount=type=secret) — token never enters layers
+# 3. BuildKit Cache Mount (--mount=type=cache) — fast incremental rebuilds
+# 4. Static compilation and minimal final runtime image (distroless:nonroot)
+# 5. PID 1 signal handling (exec-form ENTRYPOINT) and non-root UID 65532
+# =============================================================================
+
+ARG GO_VERSION=1.23
+FROM golang:${GO_VERSION}-alpine3.20 AS builder
+
+RUN apk add --no-cache git ca-certificates tzdata
+
+WORKDIR /src
+
+# 1. Copy only dependency manifests first to maximize layer caching
+COPY go.mod go.sum ./
+
+# 2. Securely download private modules via BuildKit Secret Mount
+# The secret is mounted in tmpfs (/run/secrets/github_token) only during RUN
+# and is guaranteed to be absent from the final image and `docker history`
+ARG GOPRIVATE_SCOPE="github.com/your-org/*"
+ENV GOPRIVATE=${GOPRIVATE_SCOPE}
+
+RUN --mount=type=secret,id=github_token \
+    --mount=type=cache,target=/go/pkg/mod \
+    if [ -s /run/secrets/github_token ]; then \
+      git config --global url."https://x-access-token:$(cat /run/secrets/github_token)@github.com/".insteadOf "https://github.com/"; \
+    fi && \
+    go mod download && \
+    go mod verify && \
+    rm -f ~/.gitconfig
+
+# 3. Copy source code and run a reproducible build
+COPY . .
+
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=dev
+
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath \
+      -ldflags="-s -w -X main.version=${VERSION}" \
+      -o /out/app ./cmd/server
+
+# =============================================================================
+# RUNTIME STAGE (Distroless Static, Non-Root UID 65532, Read-Only Compatible)
+# For dynamically linked binaries or Node/Python, use alpine:3.20 / slim
+# with `dumb-init` installed (`ENTRYPOINT ["/usr/bin/dumb-init", "--"]`)
+# =============================================================================
+FROM gcr.io/distroless/static-debian12:nonroot AS runtime
+
+COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo
+COPY --from=builder --chown=65532:65532 /out/app /app
+
+USER 65532:65532
+EXPOSE 8080
+
+# Strictly exec form so the process receives SIGTERM directly as PID 1
+ENTRYPOINT ["/app"]
